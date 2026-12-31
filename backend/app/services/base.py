@@ -9,30 +9,38 @@ konkret, jadi ABC di sini bukan wadah kosong:
    (name-mangled). Karena ada state, method di sini adalah *instance method*
    yang benar-benar memakai `self`, bukan `@staticmethod` yang hanya kebetulan
    berkelompok.
-2. **Kerangka CRUD bersama** — `get_all`/`create`/`update`/`delete` ditulis
-   **satu kali**. Sebelumnya method itu digandakan antara
+2. **Kerangka CRUD bersama** — `get_all`/`create`/`update`/`delete`/`get_by_id`
+   ditulis **satu kali**. Sebelumnya method itu digandakan antara
    `category_service.py` dan `promo_service.py`.
 3. **Tiga method abstract** — `_client`, `_order_clause`, dan `_serialize`.
    Ketiganya *harus* berbeda per tabel, sehingga subclass **wajib** mengisinya;
    Python menolak meng-instansiasi subclass yang belum melengkapinya.
+   `get_by_id` **tidak** abstract: kontraknya sama untuk semua tabel
+   (`None` bila tidak ada), jadi menuliskannya di induk mencegah subclass
+   diam-diam mengubah perilaku (LSP).
 
 Alasan desain yang perlu disebut saat presentasi: kita **tidak** memaksakan
 seluruh service masuk ke hierarki ini. `OrderService`, `CartService`,
 `DashboardService`, dan `InventoryService` sengaja tetap class mandiri karena
-mereka bukan CRUD satu tabel (lihat komentar modul masing-masing dan
-`app/services/__init__.py`).
+mereka bukan CRUD satu tabel — memaksakannya menuntut `get_all`/`delete` yang
+tidak bermakna (lihat `app/services/__init__.py`).
 
 Kontrak lain di modul ini mengikuti pembagian yang sama:
 
 - `BookRepository` — baca katalog buku, dua implementasi (ORM + PostgREST).
-- `MarketplaceSourceRepository` / `MarketplacePriceRepository` — konfigurasi dan
-  hasil perbandingan harga marketplace, satu implementasi ORM masing-masing.
+- `BacaSumberMarketplace` / `KelolaSumberMarketplace` — sumber harga marketplace
+  (dibaca pembanding, dikelola endpoint admin), satu implementasi ORM.
+- `MarketplacePriceRepository` — riwayat harga marketplace: `BacaSnapshotHarga`
+  (baca) + `TambahSnapshotHarga` (tambah, append-only).
 - `ReportService` — agregasi lintas tabel untuk dashboard.
 """
 
 from abc import ABC, abstractmethod
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Protocol
 from uuid import UUID
+
+from app.services.repositori_tabel import RepositoriTabel
 
 
 class SupabaseTableService(ABC):
@@ -51,12 +59,15 @@ class SupabaseTableService(ABC):
     #: Pesan `ValueError` ketika `create` tidak mengembalikan baris apa pun.
     CREATE_FAILED_MESSAGE: str = "Data gagal dibuat."
 
-    def __init__(self) -> None:
+    jenis_repositori: Callable[[Callable[[], Any]], RepositoriTabel]
+
+    def __init__(self, repositori: RepositoriTabel | None = None) -> None:
         # State instance — inilah alasan method di class ini bukan @staticmethod.
         # Disimpan *private* (name-mangled jadi `_SupabaseTableService__table_name`)
         # supaya subclass tidak bisa menimpanya diam-diam dan merusak invariant
         # "satu service = satu tabel".
         self.__table_name = self.TABLE
+        self._repositori = repositori if repositori is not None else self.jenis_repositori(self._table)
 
     @property
     def table_name(self) -> str:
@@ -103,16 +114,16 @@ class SupabaseTableService(ABC):
         """
         raise NotImplementedError
 
-    @abstractmethod
-    def get_by_id(self, row_id: str) -> dict[str, Any] | None:
-        """Ambil satu baris; `None` bila tidak ada.
+    def get_by_id(self, identitas: str) -> dict[str, Any] | None:
+        """Ambil satu baris; `None` bila tidak ada, untuk **semua** subclass.
 
-        Wajib abstract karena **semantik "tidak ada" berbeda**: `categories`
-        memakai `.single()` sehingga baris kosong melempar error, sementara
-        `promos` membaca daftar dan mengembalikan `None`. Perbedaan ini nyata
-        dan harus diputuskan tiap subclass, bukan ditebak di sini.
+        Dulu abstract karena `categories` melempar error dan `promos`
+        mengembalikan `None`. Kontrak repo sekarang seragam (`ambil` →
+        `None`), sehingga kerangka ini bisa ditulis sekali tanpa
+        memaksa subclass menawarkan perilaku yang berbeda.
         """
-        raise NotImplementedError
+        row = self._repositori.ambil(self.COLUMNS, identitas)
+        return self._serialize(row) if row is not None else None
 
     # ------------------------------------------------------------------
     # Method konkret — diwarisi apa adanya oleh subclass.
@@ -129,71 +140,94 @@ class SupabaseTableService(ABC):
     def get_all(self) -> list[dict[str, Any]]:
         """Daftar seluruh baris, terurut dan terserialisasi sesuai subclass."""
         column, desc = self._order_clause()
-        res = self._table().select(self.COLUMNS).order(column, desc=desc).execute()
-        return [self._serialize(row) for row in (res.data or [])]
+        rows = self._repositori.daftar(self.COLUMNS, column, desc)
+        return [self._serialize(row) for row in rows]
 
     def create(self, payload: Any) -> dict[str, Any]:
         """Sisipkan satu baris dari payload Pydantic, kembalikan baris terserialisasi."""
-        res = self._table().insert(payload.model_dump(mode="json")).execute()
-        if not res.data:
+        rows = self._repositori.tambah(payload.model_dump(mode="json"))
+        if not rows:
             raise ValueError(self.CREATE_FAILED_MESSAGE)
-        return self._serialize(res.data[0])
+        return self._serialize(rows[0])
 
-    def update(self, row_id: str, payload: Any) -> dict[str, Any]:
+    def update(self, identitas: str, payload: Any) -> dict[str, Any]:
         """Terapkan perubahan parsial, kembalikan baris baru.
 
         Subclass boleh meng-override dan memanggil `super().update(...)` untuk
         menambah validasi — lihat `PromoService.update`.
+
+        Nama parameter `identitas` disamakan dengan kontrak `LayananTabel`
+        (LSP): pemanggil yang memegang kontrak bisa memakai keyword di
+        implementasi mana pun.
         """
         changes = payload.model_dump(mode="json", exclude_unset=True)
-        res = self._table().update(changes).eq("id", row_id).execute()
-        return self._serialize(res.data[0])
+        return self._serialize(self._repositori.ubah(identitas, changes))
 
-    def delete(self, row_id: str) -> None:
+    def delete(self, identitas: str) -> None:
         """Hapus satu baris, setelah menjalankan hook `_before_delete()`.
 
         Ini *template method*: kerangka hapus ada di induk, sementara langkah
         tambahan dititipkan lewat hook — lihat `PromoService._before_delete`.
         """
-        self._before_delete(row_id)
-        self._table().delete().eq("id", row_id).execute()
+        self._before_delete(identitas)
+        self._repositori.hapus(identitas)
 
     # ------------------------------------------------------------------
     # Hook (protected, default no-op) — titik ekstensi tanpa mengubah kerangka.
     # ------------------------------------------------------------------
 
-    def _before_delete(self, row_id: str) -> None:
+    def _before_delete(self, identitas: str) -> None:
         """Dijalankan `delete()` sebelum baris dihapus. Default: tidak melakukan apa-apa."""
         return
 
 
-class BookRepository(ABC):
-    """Kontrak baca katalog buku — satu antarmuka, dua sumber data.
+class BookReader(Protocol):
+    """Kontrak baca katalog jalur **async** (SQLAlchemy).
 
-    `OrmBookRepository` (SQLAlchemy, async) dan `RestBookRepository` (PostgREST,
-    sinkron) sama-sama memenuhi kontrak ini. Mereka berbagi **kontrak**, bukan
-    implementasi: karena itu ABC ini hanya menuntut *nama method* ada, tanpa
-    memaksa bentuk `async`/`sync` — perbedaan itu justru bagian dari dua
-    implementasinya, dan memaksa satu signature seragam akan membuat typing
-    salah untuk salah satu jalur.
+    Dua jalur baca tidak bisa berbagi satu kontrak: `OrmBookRepository` memakai
+    `AsyncSession` (method `async`), sedangkan `RestBookRepository` memakai klien
+    `supabase` yang sinkron. Memaksakan satu signature bersama membuat typing
+    salah untuk salah satunya — persis kesalahan yang dulu ada di sini, ketika
+    ABC mendeklarasikan `get()` sinkron sementara implementasi ORM-nya `async`.
 
-    ABC ini juga menjadi rumah bersama bagi satu util yang sebelumnya digandakan
-    di kedua jalur: `_search_term()`. Inilah nilai nyata dari inheritance di
-    sini — bukan sekadar penanda, tapi menghapus duplikasi.
-
-    Jalur tulis (create/update/delete) sengaja **tidak** masuk kontrak ini:
-    hanya jalur baca yang punya dua implementasi untuk dipertukarkan.
+    Karena itu kontrak dipisah per model eksekusi. Pemanggil memilih jalur
+    eksplisit (`load_book_for_read` memilih keduanya dengan urutan fallback),
+    bukan menukar objek dengan tipe yang sama.
     """
 
-    @abstractmethod
-    def get(self, book_id: UUID) -> Any:
-        """Satu buku. Bentuk hasilnya (dict) disepakati kedua implementasi."""
-        raise NotImplementedError
+    async def get(self, book_id: UUID) -> dict[str, Any] | None:
+        """Satu buku sebagai dict; `None` bila barisnya tidak ada."""
+        ...
 
-    @abstractmethod
-    def list_page(self, page: int, page_size: int, q: str | None) -> Any:
-        """Satu halaman buku beserta total barisnya."""
-        raise NotImplementedError
+    async def list_page(
+        self, page: int, page_size: int, q: str | None
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Satu halaman buku (dict) beserta total baris."""
+        ...
+
+
+class BookFallbackReader(Protocol):
+    """Kontrak baca katalog jalur **sinkron** (PostgREST) — hanya untuk fallback."""
+
+    def get(self, book_id: UUID) -> dict[str, Any] | None:
+        """Satu buku sebagai dict; `None` bila barisnya tidak ada."""
+        ...
+
+    def list_page(
+        self, page: int, page_size: int, q: str | None
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Satu halaman buku (dict) beserta total baris."""
+        ...
+
+
+class BookRepository:
+    """Rumah util pencarian yang dipakai kedua jalur baca.
+
+    Bukan kontrak substitusi — lihat `BookReader`/`BookFallbackReader` untuk
+    itu. Kelas ini hanya menyimpan `_search_term()` yang sebelumnya digandakan
+    di kedua implementasi: satu tempat untuk aturan "kapan kata kunci dianggap
+    kosong".
+    """
 
     @staticmethod
     def _search_term(q: str | None) -> str | None:
@@ -234,21 +268,13 @@ class ReportService(ABC):
         return row.get("status") != ReportService.EXCLUDED_STATUS
 
 
-class MarketplaceSourceRepository(ABC):
-    """Kontrak penyimpanan *sumber* harga marketplace (tabel `marketplace_sources`).
+class BacaSumberMarketplace(ABC):
+    """ISP: operasi baca yang dibutuhkan pembanding harga (tabel `marketplace_sources`).
 
-    Berbeda dari `BookRepository` yang punya dua implementasi (ORM dan PostgREST),
-    kontrak ini hanya punya **satu** implementasi: data ini milik backend sendiri,
-    bukan katalog publik yang perlu jalur cadangan. ABC-nya tetap ada karena tiga
-    alasan nyata:
-
-    1. Layer API hanya boleh bergantung pada kontrak, bukan kelas konkret —
-       sehingga pengujian bisa menyuntikkan fake in-memory (lihat
-       `tests/test_marketplaces.py`) tanpa menyentuh database, seperti yang sudah
-       dilakukan `tests/test_books.py` dengan `FakeSession`.
-    2. Semua method-nya `async`, jadi bentuknya disepakati sekali di sini.
-    3. Nama method-nya dibagi dengan `MarketplacePriceRepository`, sehingga
-       service orkestrasi memperlakukan keduanya dengan cara yang sama.
+    Pembanding harga hanya *membaca* sumber; ia tidak pernah membuat, mengubah,
+    atau menghapusnya. Dulu kontraknya satu ABC berisi enam method, sehingga
+    service yang cuma membaca tetap menuntut kemampuan tulis dari setiap
+    implementasi dan fake.
     """
 
     @abstractmethod
@@ -256,10 +282,15 @@ class MarketplaceSourceRepository(ABC):
         """Semua sumber milik satu buku; `only_active` menyaring yang dimatikan admin."""
         raise NotImplementedError
 
-    @abstractmethod
-    async def get(self, source_id: UUID) -> Any | None:
-        """Satu sumber; `None` bila tidak ada."""
-        raise NotImplementedError
+
+class KelolaSumberMarketplace(BacaSumberMarketplace):
+    """ISP: operasi tulis sumber, hanya untuk endpoint admin.
+
+    Mewarisi `list_for_book` karena endpoint admin memang menampilkan daftar
+    sebelum mengubah. Method baca-satu (`get`) tidak ada di kontrak: ia hanya
+    dipakai internal implementasi ORM (`update`/`delete`), jadi bukan janji
+    yang harus dipenuhi setiap implementasi.
+    """
 
     @abstractmethod
     async def create(self, payload: Any) -> Any:
@@ -287,13 +318,8 @@ class MarketplaceSourceRepository(ABC):
         raise NotImplementedError
 
 
-class MarketplacePriceRepository(ABC):
-    """Kontrak penyimpanan *hasil* harga marketplace (tabel `marketplace_prices`).
-
-    Bentuknya **append-only**: `add_snapshot` hanya menyisipkan baris baru. Tidak
-    ada `update` di kontrak ini dengan sengaja — menimpa baris lama akan
-    menghapus riwayat, padahal riwayat itulah yang membuat tren harga mungkin.
-    """
+class BacaSnapshotHarga(ABC):
+    """ISP: operasi baca riwayat harga (tabel `marketplace_prices`)."""
 
     @abstractmethod
     async def latest_for_book(self, book_id: UUID) -> list[Any]:
@@ -305,10 +331,13 @@ class MarketplacePriceRepository(ABC):
         """Riwayat harga satu buku, terbaru lebih dulu, dibatasi `limit` baris."""
         raise NotImplementedError
 
-    @abstractmethod
-    async def add_snapshot(self, payload: Any) -> Any:
-        """Sisipkan satu titik harga baru (tidak pernah menimpa baris lama)."""
-        raise NotImplementedError
+
+class TambahSnapshotHarga(ABC):
+    """ISP: satu-satunya cara menulis riwayat — append, tidak pernah menimpa.
+
+    Tidak ada `update` dengan sengaja: menimpa baris lama akan menghapus
+    riwayat, padahal riwayat itulah yang membuat tren harga mungkin.
+    """
 
     @abstractmethod
     async def add_snapshots(self, payloads: list[Any]) -> list[Any]:
@@ -318,3 +347,8 @@ class MarketplacePriceRepository(ABC):
         marketplace — sumber utama lambatnya modal perbandingan harga.
         """
         raise NotImplementedError
+
+
+class MarketplacePriceRepository(BacaSnapshotHarga, TambahSnapshotHarga):
+    """Kontrak gabungan untuk pembanding harga: ia membaca cache **dan** menulis
+    snapshot baru. Pemanggil yang hanya membaca cukup meminta `BacaSnapshotHarga`."""

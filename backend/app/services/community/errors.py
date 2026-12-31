@@ -17,14 +17,12 @@ Pilihan status sengaja berbeda per situasi supaya tidak membocorkan eksistensi:
 
 from __future__ import annotations
 
+from app.core.service_error import ServiceError
 
-class CommunityError(Exception):
-    """Kesalahan yang sudah dipetakan ke status HTTP."""
 
-    def __init__(self, status_code: int, message: str) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.message = message
+class CommunityError(ServiceError):
+    """Kesalahan grup/pesan. Bentuknya dari `ServiceError`; tipe ini menjaga
+    `except CommunityError` di router komunitas tetap sempit."""
 
 
 def not_found_group() -> CommunityError:
@@ -42,15 +40,9 @@ def conflict(message: str) -> CommunityError:
     return CommunityError(409, message)
 
 
-def invalid(message: str) -> CommunityError:
-    """Kursor atau parameter yang tidak valid."""
-    return CommunityError(422, message)
-
-
 __all__ = [
     "CommunityError",
     "conflict",
     "forbidden",
-    "invalid",
     "not_found_group",
 ]

@@ -93,21 +93,6 @@ class Settings(BaseSettings):
         default="nvidia/nemotron-3-ultra-550b-a55b:free",
         description="Model gratis OpenRouter",
     )
-    #: Endpoint Chat Completions OpenRouter. Bisa diarahkan ke gateway lain
-    #: yang kompatibel tanpa mengubah kode.
-    OPENROUTER_BASE_URL: str = Field(
-        default="https://openrouter.ai/api/v1",
-        description="Base URL API OpenRouter",
-    )
-    #: Batas satu panggilan model (detik). Lebih kecil dari batas request
-    #: frontend supaya pengguna menerima fallback, bukan timeout kosong.
-    OPENROUTER_TIMEOUT_SECONDS: float = Field(
-        default=30.0, gt=0, description="Batas waktu panggilan model OpenRouter"
-    )
-    #: Batas token keluaran per panggilan — kontrol biaya per giliran.
-    OPENROUTER_MAX_OUTPUT_TOKENS: int = Field(
-        default=900, ge=64, description="Token keluaran maksimum OpenRouter"
-    )
 
     #: Kunci API Google Books, dipakai adapter `google_books`. Kuota harian untuk
     #: permintaan tanpa kunci terukur `0`, jadi tanpa nilai ini setiap pencarian

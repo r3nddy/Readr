@@ -1,7 +1,7 @@
 """Endpoint ulasan buku.
 
 Pola yang sama dengan endpoint community: router hanya menerjemahkan
-HTTP ↔ `ReviewService`, dan `CommunityError` menjadi `HTTPException` dengan
+HTTP ↔ `ReviewService`, dan `ReviewError` menjadi `HTTPException` dengan
 detail Bahasa Indonesia. Izin, spam, dan batas harian diputuskan di service.
 
 - `GET  /books/{book_id}/reviews` — publik? Tidak: seluruh API wajib login
@@ -16,13 +16,13 @@ detail Bahasa Indonesia. Izin, spam, dan batas harian diputuskan di service.
 
 from __future__ import annotations
 
-import asyncio
 from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import RewardsSvc, review_http
 from app.core.security import UserPayload, get_current_user, require_admin, require_user
 from app.db.session import get_db
 from app.schemas.common import ApiResponse
@@ -34,10 +34,10 @@ from app.schemas.review import (
     ReviewRead,
     ReviewUpdate,
 )
-from app.services.community.errors import CommunityError
+from app.services.review_errors import ReviewError
 from app.services.review_repository import OrmReviewRepository
 from app.services.review_service import ReviewService
-from app.services.rewards.service import rewards_service
+from app.services.rewards_hooks import RewardHooks
 
 router = APIRouter(tags=["reviews"])
 
@@ -47,32 +47,19 @@ Admin = Annotated[UserPayload, Depends(require_admin)]
 Db = Annotated[AsyncSession, Depends(get_db)]
 
 
-def get_review_service(db: Db) -> ReviewService:
+def get_review_service(db: Db, rewards: RewardsSvc) -> ReviewService:
     """Service ulasan; provider terpisah agar mudah diganti di tes."""
-    return ReviewService(OrmReviewRepository(db), on_approved=_reward_approved_review)
-
-
-async def _reward_approved_review(admin: UserPayload, review: ReviewRead) -> None:
-    """Hook Book Rewards: beri poin ulasan yang baru disetujui.
-
-    Dijalankan sebelum commit moderasi, sehingga kegagalan ledger membatalkan
-    keputusan — tidak ada ulasan "approved" tanpa reward. Ledger berjalan di
-    koneksi PostgREST terpisah (sinkron) karena RPC `apply_point_transaction`
-    hanya tersedia untuk `service_role`; idempotensinya per (pengguna, buku)
-    membuat pemanggilan ulang aman.
-    """
-    await asyncio.to_thread(
-        rewards_service.reward_review,
-        review_id=review.id,
-        reviewer=admin.id,
+    return ReviewService(
+        OrmReviewRepository(db),
+        on_approved=RewardHooks(rewards).review_approved,
     )
 
 
 ReviewSvc = Annotated[ReviewService, Depends(get_review_service)]
 
 
-def _http(exc: CommunityError) -> HTTPException:
-    return HTTPException(status_code=exc.status_code, detail=exc.message)
+def _http(exc: ReviewError) -> HTTPException:
+    return review_http(exc)
 
 
 def _ok(data: Any, pesan: str) -> ApiResponse[Any]:
@@ -90,7 +77,7 @@ async def list_reviews(
     """Ulasan tayang (approved/rewarded) untuk satu buku + rata-rata rating."""
     try:
         data = await service.list_visible(book_id, page=page, limit=limit)
-    except CommunityError as exc:
+    except ReviewError as exc:
         raise _http(exc) from None
     return _ok(data, "Daftar ulasan berhasil diambil.")
 
@@ -109,7 +96,7 @@ async def create_review(
     """Tulis ulasan baru (selalu `pending` sampai dimoderasi)."""
     try:
         data = await service.create(current_user, book_id, payload)
-    except CommunityError as exc:
+    except ReviewError as exc:
         raise _http(exc) from None
     return _ok(data, "Ulasan terkirim dan menunggu moderasi.")
 
@@ -121,7 +108,7 @@ async def list_my_reviews(
     """Semua ulasan milik pengguna, termasuk yang pending/rejected."""
     try:
         data = await service.list_mine(current_user)
-    except CommunityError as exc:
+    except ReviewError as exc:
         raise _http(exc) from None
     return _ok(data, "Daftar ulasan saya berhasil diambil.")
 
@@ -136,7 +123,7 @@ async def update_review(
     """Edit ulasan sendiri. Ulasan yang sudah mendapat poin tidak dapat diubah."""
     try:
         data = await service.update(current_user, review_id, payload)
-    except CommunityError as exc:
+    except ReviewError as exc:
         raise _http(exc) from None
     return _ok(data, "Ulasan berhasil diperbarui.")
 
@@ -157,7 +144,7 @@ async def list_reviews_for_moderation(
         items, total, total_pages = await service.list_for_moderation(
             status=status_filter, page=page, limit=limit
         )
-    except CommunityError as exc:
+    except ReviewError as exc:
         raise _http(exc) from None
     data = ReviewQueuePage(
         items=items,
@@ -181,7 +168,7 @@ async def moderate_review(
     """Setujui atau tolak ulasan. Keputusan yang sudah final tidak bisa diubah."""
     try:
         data = await service.moderate(admin, review_id, payload)
-    except CommunityError as exc:
+    except ReviewError as exc:
         raise _http(exc) from None
     pesan = "Ulasan disetujui." if payload.status == "approved" else "Ulasan ditolak."
     return _ok(data, pesan)

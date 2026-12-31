@@ -2,20 +2,20 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, status
 
-from app.core.errors import SERVICE_ERRORS
+from app.api.deps import CategorySvc
 from app.core.security import UserPayload, require_admin
 from app.schemas.category import CategoryCreate, CategoryResponse, CategoryUpdate
 from app.schemas.common import ApiResponse
-from app.services.category_service import category_service
+from app.services.kesalahan_katalog import EntriTidakDitemukan, operasi_katalog
 
 router = APIRouter(prefix="/categories", tags=["Kategori"])
 
 
 @router.get("", response_model=ApiResponse[list[CategoryResponse]])
-async def list_categories():
-    categories = category_service.get_all()
+async def list_categories(service: CategorySvc):
+    categories = service.get_all()
     return ApiResponse(
         sukses=True,
         pesan="Daftar kategori berhasil dimuat.",
@@ -24,13 +24,10 @@ async def list_categories():
 
 
 @router.get("/{category_id}", response_model=ApiResponse[CategoryResponse])
-async def get_category(category_id: str):
-    cat = category_service.get_by_id(category_id)
+async def get_category(category_id: str, service: CategorySvc):
+    cat = service.get_by_id(category_id)
     if not cat:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Kategori dengan ID {category_id} tidak ditemukan.",
-        )
+        raise EntriTidakDitemukan(f"Kategori dengan ID {category_id} tidak ditemukan.")
     return ApiResponse(
         sukses=True,
         pesan="Detail kategori berhasil dimuat.",
@@ -42,18 +39,14 @@ async def get_category(category_id: str):
 async def create_category(
     payload: CategoryCreate,
     current_user: Annotated[UserPayload, Depends(require_admin)],
+    service: CategorySvc,
 ):
-    try:
-        new_cat = category_service.create(payload)
+    with operasi_katalog("Gagal menambahkan kategori"):
+        new_cat = service.create(payload)
         return ApiResponse(
             sukses=True,
             pesan=f"Kategori '{payload.name}' berhasil dibuat.",
             data=new_cat,
-        )
-    except SERVICE_ERRORS as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Gagal menambahkan kategori: {e!s}",
         )
 
 
@@ -62,25 +55,15 @@ async def update_category(
     category_id: str,
     payload: CategoryUpdate,
     current_user: Annotated[UserPayload, Depends(require_admin)],
+    service: CategorySvc,
 ):
-    existing = category_service.get_by_id(category_id)
-    if not existing:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Kategori dengan ID {category_id} tidak ditemukan.",
-        )
-
-    try:
-        updated = category_service.update(category_id, payload)
+    # Pemeriksaan "ada" ada di service; `_checked` melempar `EntriTidakDitemukan`.
+    with operasi_katalog("Gagal memperbarui kategori"):
+        updated = service.update_checked(category_id, payload)
         return ApiResponse(
             sukses=True,
             pesan="Kategori berhasil diperbarui.",
             data=updated,
-        )
-    except SERVICE_ERRORS as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Gagal memperbarui kategori: {e!s}",
         )
 
 
@@ -88,23 +71,13 @@ async def update_category(
 async def delete_category(
     category_id: str,
     current_user: Annotated[UserPayload, Depends(require_admin)],
+    service: CategorySvc,
 ):
-    existing = category_service.get_by_id(category_id)
-    if not existing:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Kategori dengan ID {category_id} tidak ditemukan.",
-        )
-
-    try:
-        category_service.delete(category_id)
+    # Pemeriksaan "ada" ada di service; `_checked` melempar `EntriTidakDitemukan`.
+    with operasi_katalog("Gagal menghapus kategori (mungkin masih digunakan pada produk)"):
+        existing = service.delete_checked(category_id)
         return ApiResponse(
             sukses=True,
             pesan=f"Kategori '{existing.get('name')}' berhasil dihapus.",
             data={"id": category_id},
-        )
-    except SERVICE_ERRORS as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Gagal menghapus kategori (mungkin masih digunakan pada produk): {e!s}",
         )

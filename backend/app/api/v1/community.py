@@ -17,7 +17,6 @@ Rate limit pengiriman pesan (`SendRateLimiter`) in-memory per proses; lihat
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Annotated, Any
 from uuid import UUID
@@ -25,6 +24,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import RewardsSvc, community_http
 from app.core.security import UserPayload, get_current_user, require_admin
 from app.db.session import get_db
 from app.schemas.common import ApiResponse
@@ -59,7 +59,7 @@ from app.services.community.repository import (
     OrmMessageInteractionRepository,
     OrmMessageRepository,
 )
-from app.services.rewards.service import rewards_service
+from app.services.rewards_hooks import RewardHooks
 
 logger = logging.getLogger(__name__)
 
@@ -85,49 +85,25 @@ def get_member_service(
 
 
 def get_message_service(
-    db: Db, groups: Annotated[GroupService, Depends(get_group_service)]
+    db: Db,
+    groups: Annotated[GroupService, Depends(get_group_service)],
+    rewards: RewardsSvc,
 ) -> MessageService:
-    """Service pesan dengan pembatas laju proses dan hook Book Rewards."""
+    """Service pesan dengan pembatas laju proses dan hook Book Rewards.
+
+    Hook disusun oleh `RewardHooks` (aturan bisnis), bukan closure di router —
+    tes yang mengganti `get_message_service` tetap tidak perlu tahu soal reward.
+    """
+    hooks = RewardHooks(rewards)
     return MessageService(
         groups,
         OrmMemberRepository(db),
         OrmMessageRepository(db),
         send_limiter,
         OrmMessageInteractionRepository(db),
-        on_contribution_approved=_reward_contribution,
-        on_helpful=_reward_helpful,
+        on_contribution_approved=hooks.contribution_approved,
+        on_helpful=hooks.answer_helpful,
     )
-
-
-async def _reward_contribution(
-    moderator: UserPayload,
-    message_id: UUID,
-    author_id: UUID,
-    payload: MessageModeration,
-) -> None:
-    """Hook Book Rewards: poin kontribusi untuk pesan yang disetujui.
-
-    Kegagalan reward (mis. cap harian) tidak menggagalkan moderasi — pesan
-    tetap disetujui, hanya poinnya yang tidak diberikan. Backfill admin dapat
-    menyusulkan reward yang tertinggal.
-    """
-    try:
-        await asyncio.to_thread(
-            rewards_service.reward_contribution,
-            message_id=message_id,
-            author_id=author_id,
-            reviewer=moderator.id,
-        )
-    except Exception:
-        logger.exception("Reward kontribusi %s gagal", message_id)
-
-
-async def _reward_helpful(message_id: UUID) -> None:
-    """Hook Book Rewards: poin penulis jawaban setelah tanda "membantu" cukup."""
-    try:
-        await asyncio.to_thread(rewards_service.reward_helpful_answer, message_id=message_id)
-    except Exception:
-        logger.exception("Reward jawaban membantu %s gagal", message_id)
 
 
 GroupSvc = Annotated[GroupService, Depends(get_group_service)]
@@ -136,10 +112,7 @@ MessageSvc = Annotated[MessageService, Depends(get_message_service)]
 
 
 def _http(exc: CommunityError) -> HTTPException:
-    headers = (
-        {"Retry-After": "5"} if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS else None
-    )
-    return HTTPException(status_code=exc.status_code, detail=exc.message, headers=headers)
+    return community_http(exc)
 
 
 def _ok(data: Any, pesan: str) -> ApiResponse[Any]:
