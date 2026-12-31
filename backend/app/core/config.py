@@ -116,7 +116,7 @@ class Settings(BaseSettings):
     #: hanya marketplace itu yang muncul di `warnings`.
     GOOGLE_BOOKS_API_KEY: str = Field(default="", description="Google Books API Key")
 
-    #: Alamat service scraper Playwright (`scraper-service`, `POST /scrape`).
+    #: Alamat service scraper Playwright (`crawler-harga-buku`, `POST /scrape`).
     #: Kosong = harga marketplace e-commerce hanya diambil dari adapter bawaan,
     #: yang saat ini diblokir anti-bot — UI tetap jalan dengan peringatan.
     SCRAPER_SERVICE_URL: str = Field(default="", description="URL service scraper Playwright")
